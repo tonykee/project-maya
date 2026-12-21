@@ -3,6 +3,9 @@
 #include "ds4_kernels.cuh"
 #include "ds4_ar_plan.hpp"
 #include "ds4_cpu_prefill_state.hpp"
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+#include "idx75.cuh"
+#endif
 #include "ds4_peer_cuda_compat.cuh"  // (the HIP names the peer all-reduce uses, on CUDA)
 #include "ds4_pdl.cuh"
 #if defined(MAYA_DS4_HAS_SM120A) && !defined(MAYA_USE_HIP)
@@ -3169,6 +3172,9 @@ sparse_attn_mh2_kernel(const float* __restrict__ q, const uint16_t* __restrict__
     }
 }
 
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+#include "attn75.inl"
+#endif
 // ---------------------------------------------------------------- sparse attention over the packed compressed rows
 // G heads of one query a block (8 / G warps a head): each pass stages 16 of a tile's rows in shared memory as BF16
 // (the window's rows as they are; the packed rows decoded - exact in BF16), once for all G heads, through one 16-byte
@@ -7644,6 +7650,27 @@ void index_score(const float* q, const float* w, const void* k, int heads, int h
         return;
     }
     if (n <= 0) return;
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+    // Only the single-session decode path with explicit limits. Packed FP4 keys.
+    static const int ix75=[](){const char *p=std::getenv("DS4_INDEX_TURING"); return p ? std::atoi(p) : 0;}();
+    if (ix75 && tc && kfmt==kKvFp4p && heads==32 && hd==128 && n>=1024 && !lim.gen && T>0 && T<=kWin) {
+        static thread_local int dev75[64]={};
+        int id=-1;
+        if (cudaGetDevice(&id)==cudaSuccess && id>=0 && id<64) {
+            if(!dev75[id]){
+                int major=0,minor=0;
+                cudaDeviceGetAttribute(&major,cudaDevAttrComputeCapabilityMajor,id);
+                cudaDeviceGetAttribute(&minor,cudaDevAttrComputeCapabilityMinor,id);
+                dev75[id]=(major==7&&minor==5)?1:-1;
+            }
+            if(dev75[id]==1){
+                if(ix75==4) pdl_launch(idx75::score<4>,dim3((n+31)/32,T),128,0,s,q,w,(const unsigned char*)k,n,cand,cand_stride,blk,lim,out,out_stride);
+                else pdl_launch(idx75::score<8>,dim3((n+63)/64,T),256,0,s,q,w,(const unsigned char*)k,n,cand,cand_stride,blk,lim,out,out_stride);
+                return;
+            }
+        }
+    }
+#endif
     // The tensor cores' kernel (RDNA 3 / 3.5: its WMMAs) sums the same exact products in another order than the CUDA
     // cores' one: the last bits differ and a long greedy run's tokens part after a while, the quality is the same.
     // HIP: on by default on gfx11 (RDNA 3; gfx12 / RDNA 4 opt-in with DS4_INDEX_TC_GFX12=1; other archs keep the CUDA
@@ -7803,9 +7830,37 @@ bool index_score_rows(const float* q, const float* w, const KeyRows& k_rows, int
     return true;
 }
 
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+#include "topk75.inl"
+#endif
 void topk(const float* vals, long long stride, int T, const Rows& r, const int* cand, int cand_stride, int blk,
           int* out, int out_stride, cudaStream_t s, const TopkScratch* sc) {
     graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: r - the rows the query sees - and the grid its length sets)
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+    // Only single-window rows with explicit bounds on the two Turing GPUs.
+    static const bool enable_tk75=[](){
+        auto v=std::getenv("DS4_TOPK_TURING");
+        return v && std::atoi(v)==1;
+    }();
+    if(enable_tk75 && !r.gen && T>=1 && T<=kWin){
+        static thread_local int supported[64]={};
+        int id=-1;
+        if(cudaGetDevice(&id)==cudaSuccess && id>=0 && id<64){
+            if(!supported[id]){
+                int mj=0,mn=0;
+                cudaDeviceGetAttribute(&mj,cudaDevAttrComputeCapabilityMajor,id);
+                cudaDeviceGetAttribute(&mn,cudaDevAttrComputeCapabilityMinor,id);
+                supported[id]=(mj==7 && mn==5)?1:-1;
+            }
+            bool valid=supported[id]==1;
+            for(int t=0;t<T;t++)valid=valid && r.n[t]>0 && r.k[t]>0 && r.k[t]<=2048 && r.n[t]<=393216;
+            if(valid){
+                tk75::pick(vals,stride,T,r,cand,cand_stride,blk,out,out_stride,s,sc);
+                return;
+            }
+        }
+    }
+#endif
     if (sc != nullptr && T <= sc->T) {   // (a few long rows: spread over segments)
         int nmax = 0, kmax = 0;
         for (int t = 0; t < T; ++t) {
@@ -8326,6 +8381,30 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
         pdl_launch(unpack_sel_kernel, dim3(cdiv(sel_stride, kStage), T), kThreads, 0, s, (const uint8_t*) ckv, sel, sel_stride, a,
                    scr->cap, scr->rows);
 #if !defined(MAYA_USE_HIP)
+#if !defined(MAYA_USE_SYCL)
+        static const int custom_att=[](){
+            const char* v=std::getenv("DS4_ATTN_TURING");
+            return v?std::atoi(v):0;
+        }();
+        int sm_major=0, sm_minor=0, device=0;
+        const bool sm75=custom_att==3 && cudaGetDevice(&device)==cudaSuccess &&
+            cudaDeviceGetAttribute(&sm_major,cudaDevAttrComputeCapabilityMajor,device)==cudaSuccess &&
+            cudaDeviceGetAttribute(&sm_minor,cudaDevAttrComputeCapabilityMinor,device)==cudaSuccess &&
+            sm_major==7 && sm_minor==5;
+        if (sm75 && !a.gen && T>0 && T<=kWin && d==512 && heads==32 &&
+            fin && !fin->pdst && !fin->q8 && !fin->dst && fin->vpp>=1) {
+            bool fit=true;
+            for(int i=0;i<T;i++) fit &= a.nwin[i]==128 && a.nsel[i]>=0 && a.nsel[i]<=scr->cap && !(a.nsel[i]%64);
+            if(fit) {
+                auto issue=[&](auto kernel){
+                    pdl_launch(kernel,dim3(heads,T),256,0,s,q,win,scr->rows,scr->cap,a,sink,heads,scale,out,*fin);
+                };
+                issue(attn75_full_kernel<4,64,true>);
+                if(fin_done)*fin_done=true;
+                return;
+            }
+        }
+#endif
         static const bool mh2_on = [] {
             const char* e = std::getenv("DS4_ATTN_MH");
             return e == nullptr || std::atoi(e) != 0;

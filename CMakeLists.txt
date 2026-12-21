@@ -1412,7 +1412,7 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
     if(MAYA_ENABLE_HIP)
       target_sources(maya-ds4 PRIVATE src/ds4/ds4_fitq_stub.cpp)
     else()
-      target_sources(maya-ds4 PRIVATE src/ds4/ds4_fitq.cu)
+      target_sources(maya-ds4 PRIVATE src/ds4/ds4_fitq.cu src/ds4/q6tile.cu)
     endif()
     # DS4_LANE_PARITY's CPU rows: each float operation the one written (the device's _rn intrinsics' roundings), so no
     # multiply-add is fused behind the source's back (GCC contracts by default where FMA is on: the AVX2 rows' target)
@@ -1604,6 +1604,9 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
     add_executable(ds4_gguf_test tests/ds4_gguf_test.cu src/ds4/ds4_gguf.cu src/ds4/ds4_gguf_cpu.cpp src/ds4/ds4_iq.cu
                                  src/ds4/ds4_iq_cpu.cpp src/ds4/ds4_kernels.cu src/ds4/ds4_lane_parity.cpp
                                  src/ds4/ds4_host_ar.cpp)
+    if(MAYA_ENABLE_CUDA)
+      target_sources(ds4_gguf_test PRIVATE src/ds4/q6tile.cu)
+    endif()
     target_include_directories(ds4_gguf_test PRIVATE ${_maya_gpu_include_directories} third_party/ggml)
     if(NOT MSVC)   # (its host side computes exp_portable too: no fused multiply-adds there either, as ds4_lane_parity.cpp)
       target_compile_options(ds4_gguf_test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-ffp-contract=off>)

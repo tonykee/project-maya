@@ -5,6 +5,7 @@
 #include "maya/kernels/lane_xor.hpp"   // warp sums in registers on RDNA
 
 #include "ds4_iq.cuh"
+#include "q6tile.cuh"
 #include "ds4_numerics.cuh"
 #include "ds4_par_exp.h"   // (DS4_LANE_PARITY: the CPU lane's MXFP4 rows reproduce this SwiGLU bit for bit)
 
@@ -2001,7 +2002,7 @@ bool mv(const x3::MvJob* jobs, int n, cudaStream_t s, const PreQ8* pre) {
         if (m.fmt == kFmtGG) {   // the activations rounded to int8 (job i's rows of the scratch), then ds4_iq's GEMV
             Scratch* sc = scratch(s);
             if (sc == nullptr || m.raw == nullptr || q.xf == nullptr || q.y == nullptr || q.ncol < 1 ||
-                q.ncol > x3::kMaxMvCols || m.k > kMaxQK || type_row_bytes(m.gg_type, m.k) == 0) {
+                q.ncol > x3::kMaxMvCols || m.k > kMaxQK || (m.gg_type != q6tile::type && type_row_bytes(m.gg_type, m.k) == 0)) {
                 std::fprintf(stderr, "ds4 gguf mv: job %d unsupported (type %s k %d n %d)\n", i, type_name(m.gg_type), m.k,
                              m.n);
                 g_errors.fetch_add(1, std::memory_order_relaxed);
@@ -2070,6 +2071,15 @@ bool mv(const x3::MvJob* jobs, int n, cudaStream_t s, const PreQ8* pre) {
     }
     QR.flush(s);
     for (int f = 0; f < 3; ++f) mv_set(f, J[f], nj[f], max_n[f], max_c[f], vec[f], s);
+    if (nij>0) {
+        iq::MvJob tile[x3::kMaxMvJobs]; int nt=0,rest=0;
+        for(int i=0;i<nij;i++){
+            if(IJ[i].type==q6tile::type)tile[nt++]=IJ[i];
+            else IJ[rest++]=IJ[i];
+        }
+        if(nt && !q6tile::mv(tile,nt,s)){fail("Q6T: invalid dense tile job");return false;}
+        nij=rest;
+    }
     if (nij > 0 && !iq::mv(IJ, nij, s)) {
         fail("mv: a low-bit job not covered");
         return false;
@@ -2080,7 +2090,9 @@ bool mv(const x3::MvJob* jobs, int n, cudaStream_t s, const PreQ8* pre) {
 
 void rows(const x3::Mat& m, uint16_t* dst, bool bf16, cudaStream_t s) {
     if (m.fmt == kFmtGG && m.raw != nullptr && !bf16) {   // (a low-bit dense matrix: ds4_iq's FP16 values of it)
-        if (!iq::f16_rows(m.gg_type, (const uint8_t*) m.raw, m.k, m.n, dst, m.k, s)) fail("rows: a low-bit type not covered");
+        if(m.gg_type==q6tile::type){
+            if(!q6tile::rows((const uint8_t*)m.raw,m.k,m.n,dst,s))fail("Q6T: invalid row view");
+        } else if (!iq::f16_rows(m.gg_type, (const uint8_t*) m.raw, m.k, m.n, dst, m.k, s)) fail("rows: a low-bit type not covered");
         check("rows");
         return;
     }
@@ -2164,7 +2176,8 @@ void moe_gate_up(const x3::MoeArgs& a, const float* x, float* h, cudaStream_t s)
     check("moe_gate_up");
 }
 
-void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* out, cudaStream_t s) {
+void moe_down_wait(const x3::MoeArgs& a, const float* h, const float* sh_out, float* out,
+                   const unsigned* wait_ptr, unsigned wait_val, cudaStream_t s) {
     graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: the combine's cpu_part / cpu_flag / cpu_picks - the answer's ring slot)
     if (!mx_geometry("moe_down", a.k, a.n_embd, a.n_ff) || h == nullptr) return;
     Scratch* sc = scratch(s);
@@ -2188,6 +2201,9 @@ void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* 
     } else {
         launch_groups<DownK>(m, a.n_embd, a.k, 1, s);
     }
+    // Only the combine reads the host's part, flag and optional per-pick rows.
+    // All device-local down rows can be enqueued before the host answers.
+    if (wait_ptr != nullptr) pdl_launch(mx_wait_kernel, 1, 32, 0, s, wait_ptr, wait_val);
     CombArgs c{};
     c.plan_ptr = a.plan_ptr;
     c.plan_w = a.plan_w;
@@ -2205,6 +2221,10 @@ void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* 
     c.n_embd = a.n_embd;
     pdl_launch(mx_combine_kernel, dim3((unsigned) ((a.n_embd + 127) / 128), 1), 128, 0, s, c);
     check("moe_down");
+}
+
+void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* out, cudaStream_t s) {
+    moe_down_wait(a, h, sh_out, out, nullptr, 0, s);
 }
 
 bool win_experts_combine(const x3::WinArgs& a, cudaStream_t s) {

@@ -439,6 +439,7 @@ static bool reuse_check_on() {
 // whose drafts are likelier to hold may take more than an even share of the 16 rows.  Every draft is still verified:
 // the same tokens, only the speed moves.  A request's own dspark_cum key keeps the fixed cut for it.  Off by default
 // (opt-in until measured on GPUs: a choice made from timings)
+static thread_local int sampled_blocks=0;
 struct DraftCost {
     maya::spec::DraftPolicy alone;                 // a request alone (and the drafter's acceptance table for all)
     std::vector<maya::spec::DraftPolicy> shared;   // --parallel: steps of n requests at [n - 2], by their rows in all
@@ -565,6 +566,7 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
         // When DS4_TREE_SPEC is active and DraftCost cut keep==0, verify the tree only if room allows a branch.
         if (keep == 0 && room > 1 && !from_lk && !drafts.empty() && temperature <= 0.0f && m.has_tree_draft()) keep = 1;
         if (keep > 0) {
+            if(m.drafts_sampled())++sampled_blocks;
             drafts.resize((size_t) keep);
             int acc = 0, next = -1;
             std::vector<int> acc_toks;
@@ -1896,7 +1898,14 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         std::vector<int64_t> asked = r.marks;
         if (r.tail > (long long) from && r.tail < (long long) r.ids.size() - 1 && m.marks_cap() > 0) {
             const bool was = tail_cost.costly();
-            if (!tail_auto || tail_cost.keep()) asked.push_back(r.tail);
+            if (!tail_auto || tail_cost.keep()) {
+                asked.push_back(r.tail);
+                // Optional additional restore point near the end. Keep the configured 512-token checkpoint as well.
+                const char* extra = std::getenv("DS4_EXTRA_TAIL");
+                if (extra && m.marks_cap()>=6 && std::strcmp(extra,"192")==0 &&
+                    r.ids.size()>1024 && (int64_t)r.ids.size()-r.tail>=256)
+                    asked.push_back((int64_t)r.ids.size()-192);
+            }
             static bool said_off = false;
             if (tail_auto && was && !said_off) {
                 std::fprintf(stderr, "maya ds4 serve: the tail restore point is left out on this PC: its read stop cost "
@@ -2151,6 +2160,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             std::fflush(stdout);
             continue;
         }
+        sampled_blocks=0; int all_calls=0;
         const double tr_parsed = now_ms();
         m.begin_request();   // (DISK_SKIP_AUTO: between requests only)
         if (round_log().f != nullptr) round_log().tag = "r" + std::to_string(++log_req);   // (DS4_ROUND_LOG)
@@ -2238,7 +2248,13 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 int off = 0, acc = 0;
                 // a round whose drafts were all below the confidence floor: the next one does without the drafter
                 // (a request's spec / dspark_conf keys over the engine's: the speed calibration measures both ways)
-                const bool try_spec = (r.spec < 0 ? spec : r.spec != 0) && !cool;
+                const bool would_rest=cool;
+                static const bool retry_enabled=[](){
+                    const char* v=std::getenv("MAYA_DS4_DRAFT_RETRY");
+                    return v && std::atoi(v)==1;
+                }();
+                bool retry=retry_enabled && r.temperature>0.f;
+                const bool try_spec = (r.spec < 0 ? spec : r.spec != 0) && (!would_rest || retry);
                 m.set_logprobs(r.logprobs, close_think ? r.think_end : -1);
                 if (lk != nullptr) lk->trust_req = r.trust;
                 if (!round(m, tok, room, try_spec, r.conf >= 0 ? r.conf : conf_min, r.temperature, r.top_p, r.top_k,
@@ -2253,6 +2269,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                     finish = "cancel";
                     break;
                 }
+                ++all_calls;
                 d_off += off;
                 d_acc += acc;
                 cool = try_spec && off == 0;
@@ -2274,6 +2291,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         //  the checkpoint at this prompt's end)
         stat_line();
         const double t2 = now_ms();
+        std::fprintf(stderr,"cycle stats: %d rounds, %d stochastic draft windows\n",all_calls,sampled_blocks);
         if (turn_trace)
             std::fprintf(stderr, "maya ds4 serve: trace got=%.1f parsed=%.1f read_start=%.1f read_end=%.1f first_t=%.1f end=%.1f\n",
                          tr_got, tr_parsed, t0, t1, tr_first, t2);

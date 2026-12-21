@@ -734,9 +734,18 @@ inline float mul_exact(float a, float b) {   // a * b rounded on its own (never 
 #define IQ_F16C IQ_AVX2
 #endif
 
-template <int NT>
-IQ_F16C void iq1s_rows_avx2(const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* out, int r0,
-                            int r1) {
+// 5120 and 2304 elements are 20 and 9 IQ1_S blocks. Let GCC hoist the fixed trip
+// counts and schedule the AVX2 row loop for the Broadwell execution units. The
+// variable-length path and the shape-specific path share every arithmetic step.
+#if defined(__GNUC__) && !defined(__clang__)
+#define MAYA_IQ1S_TARGET __attribute__((target("avx2,fma,f16c,tune=broadwell")))
+#else
+#define MAYA_IQ1S_TARGET IQ_F16C
+#endif
+template <int NT, int FixedBlocks = 0>
+MAYA_IQ1S_TARGET void iq1s_rows_avx2(const uint8_t* w, size_t rb, int block_count, const block_q8_K* const* y,
+                                     float* const* out, int r0, int r1) {
+    const int nb = FixedBlocks ? FixedBlocks : block_count;
     const bool fa = (g_iq1_fma & 1) != 0, ff = (g_iq1_fma & 2) != 0;
     // index j of a block (chunk j / 4): qs[j] | bits 3 (j % 4) .. + 2 of qh[j / 4] at 8 - qh's word to each of its 4
     // indices (a byte shuffle), the field to bits 9-11 (a multiply by 512 / 64 / 8 / 1), masked, then down by one
@@ -813,6 +822,18 @@ IQ_F16C void iq1s_rows_avx2(const uint8_t* w, size_t rb, int nb, const block_q8_
         for (int t = 0; t < NT; ++t)
             out[t][r - r0] = ff ? std::fma(IQ1S_DELTA, acc1[t], hsum_ggml(accf[t])) : hsum_ggml(accf[t]) + mul_exact(IQ1S_DELTA, acc1[t]);
     }
+}
+
+#undef MAYA_IQ1S_TARGET
+template<int NT>
+void iq1s_rows_dispatch(const uint8_t* w,size_t rb,int nb,const block_q8_K* const* y,float* const* out,int r0,int r1){
+    static const bool fixed=[](){
+        const char* v=std::getenv("MAYA_DS4_IQ1_SHAPES");
+        return v && std::atoi(v)==1;
+    }();
+    if(fixed && nb==20) return iq1s_rows_avx2<NT,20>(w,rb,nb,y,out,r0,r1);
+    if(fixed && nb==9) return iq1s_rows_avx2<NT,9>(w,rb,nb,y,out,r0,r1);
+    iq1s_rows_avx2<NT>(w,rb,nb,y,out,r0,r1);
 }
 
 // ---- the same rows in 512-bit lanes (AVX-512 BW + VBMI, BMI2: Ice Lake and later Intel, Zen 4 / Zen 5), the GLM
@@ -1110,10 +1131,10 @@ void iq1s_rows_n(const uint8_t* w, size_t rb, int n, const void* const* act, int
             o[t] = out[t0 + t];
         }
         switch (c) {
-            case 1: iq1s_rows_avx2<1>(w, rb, nb, y, o, r0, r1); break;
-            case 2: iq1s_rows_avx2<2>(w, rb, nb, y, o, r0, r1); break;
-            case 3: iq1s_rows_avx2<3>(w, rb, nb, y, o, r0, r1); break;
-            default: iq1s_rows_avx2<4>(w, rb, nb, y, o, r0, r1); break;
+            case 1: iq1s_rows_dispatch<1>(w, rb, nb, y, o, r0, r1); break;
+            case 2: iq1s_rows_dispatch<2>(w, rb, nb, y, o, r0, r1); break;
+            case 3: iq1s_rows_dispatch<3>(w, rb, nb, y, o, r0, r1); break;
+            default: iq1s_rows_dispatch<4>(w, rb, nb, y, o, r0, r1); break;
         }
     }
 }
@@ -1866,7 +1887,74 @@ void iq_cpu_prepare_rows(int type) {
     detail::prepare_cpu_rows(type, GGML_TYPE_IQ1_S, own_nt, kc::native_rows1_exact, kc::native_multi_rows_exact);
 }
 
+#if defined(IQ_X86) && (defined(__GNUC__) || defined(__clang__))
+// Q8_K with the same first maximum, round-to-nearest and 16-value sums as the linked ggml.
+// For a zero block the reference leaves bsums untouched, so keep its exact behavior.
+__attribute__((target("avx2"))) static bool fast_q8k_rows(const float *x, int k, block_q8_K *out) {
+    const __m256 sign = _mm256_set1_ps(-0.f);
+    const __m256i order = _mm256_setr_epi32(0,4,1,5,2,6,3,7);
+    const __m256i ones = _mm256_set1_epi8(1);
+    for (int b=0;b<k/256;++b,x+=256) {
+        auto& y=out[b];
+        __m256 a=_mm256_setzero_ps(), c=a;
+        for (int j=0;j<256;j+=16){
+            a=_mm256_max_ps(a,_mm256_andnot_ps(sign,_mm256_loadu_ps(x+j)));
+            c=_mm256_max_ps(c,_mm256_andnot_ps(sign,_mm256_loadu_ps(x+j+8)));
+        }
+        a=_mm256_max_ps(a,c);
+        a=_mm256_max_ps(a,_mm256_permute2f128_ps(a,a,1));
+        a=_mm256_max_ps(a,_mm256_permute_ps(a,0x4e));
+        a=_mm256_max_ps(a,_mm256_permute_ps(a,0xb1));
+        if (_mm256_cvtss_f32(a)==0.f) {y.d=0.f;std::memset(y.qs,0,256);continue;}
+        float peak=0.f;
+        for (int j=0;j<256;j+=8) {
+            const unsigned mask=_mm256_movemask_ps(_mm256_cmp_ps(a,_mm256_andnot_ps(sign,_mm256_loadu_ps(x+j)),_CMP_EQ_OQ));
+            if(mask){peak=x[j+__builtin_ctz(mask)];break;}
+        }
+        if (!std::isfinite(peak) || peak==0.f) return false;
+        const float scale=-127.f/peak;
+        if (!std::isfinite(scale)) return false;
+        y.d=1.f/scale;
+        const __m256 sc=_mm256_set1_ps(scale);
+        for(int j=0;j<256;j+=32){
+            const __m256i v0=_mm256_cvtps_epi32(_mm256_mul_ps(sc,_mm256_loadu_ps(x+j)));
+            const __m256i v1=_mm256_cvtps_epi32(_mm256_mul_ps(sc,_mm256_loadu_ps(x+j+8)));
+            const __m256i v2=_mm256_cvtps_epi32(_mm256_mul_ps(sc,_mm256_loadu_ps(x+j+16)));
+            const __m256i v3=_mm256_cvtps_epi32(_mm256_mul_ps(sc,_mm256_loadu_ps(x+j+24)));
+            const auto v=_mm256_permutevar8x32_epi32(_mm256_packs_epi16(_mm256_packs_epi32(v0,v1),_mm256_packs_epi32(v2,v3)),order);
+            _mm256_storeu_si256((__m256i*)(y.qs+j),v);
+            const auto s=_mm256_maddubs_epi16(ones,v);
+            const auto m=_mm256_madd_epi16(s,_mm256_set1_epi16(1));
+            const auto h=_mm256_hadd_epi32(m,m);
+            const auto f=_mm256_hadd_epi32(h,h);
+            y.bsums[j/16]=int16_t(_mm256_extract_epi32(f,0));
+            y.bsums[j/16+1]=int16_t(_mm256_extract_epi32(f,4));
+        }
+    }
+    return true;
+}
+#endif
 void iq_cpu_quant(int act, const float* x, int k, void* dst) {
+#if defined(IQ_X86) && (defined(__GNUC__) || defined(__clang__))
+    if (act==GGML_TYPE_Q8_K && k>0 && k%256==0 && isa().avx2 && (_mm_getcsr() & 0x6000)==0) {
+        static const bool on=[]{
+            const char *p=std::getenv("MAYA_DS4_EXACT_Q8K");
+            if(!p || std::atoi(p)!=1)return false;
+            alignas(32) float vals[512];
+            block_q8_K a[2],b[2];
+            for(int j=0;j<12;++j){
+                for(int i=0;i<512;++i) vals[i]=j==0?0.f:j==1?(i%256==0?127.f:float(i%251-126)+.5f):std::sin(float(i*31+j)*.07f)*.83f;
+                if(j>1){vals[9+j]=j%2?1.f:-1.f;vals[185]=-vals[9+j];}
+                std::memset(a,0,sizeof(a));std::memset(b,0,sizeof(b));
+                ggml_get_type_traits_cpu(GGML_TYPE_Q8_K)->from_float(vals,a,512);
+                if(!fast_q8k_rows(vals,512,b)||std::memcmp(a,b,sizeof(a))!=0){std::fprintf(stderr,"ds4: AVX2 Q8_K mismatch; using ggml\n");return false;}
+            }
+            std::fprintf(stderr,"ds4: bit-checked AVX2 Q8_K active\n");
+            return true;
+        }();
+        if(on && fast_q8k_rows(x,k,(block_q8_K*)dst))return;
+    }
+#endif
     kc::NativeFmt n;
     n.gu_act = act;
     n.n_embd = k;

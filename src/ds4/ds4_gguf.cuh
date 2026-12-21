@@ -96,6 +96,9 @@ void rows(const x3::Mat& m, uint16_t* dst, bool bf16, cudaStream_t s);
 /// roles' types in lay.gg_type, see expert_type).
 void moe_gate_up(const x3::MoeArgs& a, const float* x, float* h, cudaStream_t s);
 void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* out, cudaStream_t s);
+// The host response is only consumed by the combine, after the GPU down rows.
+void moe_down_wait(const x3::MoeArgs& a, const float* h, const float* sh_out, float* out,
+                   const unsigned* wait_ptr, unsigned wait_val, cudaStream_t s);
 bool win_experts(const x3::WinArgs& a, cudaStream_t s, bool skip_combine = false);
 bool win_experts_combine(const x3::WinArgs& a, cudaStream_t s);
 void set_gate_up(const x3::SetArgs& a, const float* x, int ldx, const int* row_idx, uint16_t* h16, int ldh,
