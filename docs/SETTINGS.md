@@ -2412,6 +2412,7 @@ the first read of the chat 16.7 -> 17.7 s.
 | `MAYA_DS4_RESTORE_TAIL` | 512 | how many tokens before the prompt's end the tail point sits; `0`: no tail point |
 | `MAYA_DS4_RESTORE_TAIL_AUTO` | 1 | the engine leaves the tail point out where it measured its cost higher than reading its tokens again (above); `0`: kept on every read, as before |
 | `MAYA_DS4_MARKS_INSIDE` | on (1) | `0`: the read stops at every point, as before |
+| `MAYA_DS4_MARKS_PREALLOC` | 0 | opt-in number of prompt checkpoint snapshot positions allocated before expert placement (max 8, also bounded by the restore-point count plus one). The expert pool accounts for the allocated VRAM; further snapshots use the ordinary capacity check. |
 | `MAYA_DS4_BATCH_MARKED_TAIL` | 0 | `1`: for fresh text prompts with a retained tail point, allow a scheduled piece to batch up to 512 rows past that point and save the point inside the feed. |
 
 The opt-in tail batching path keeps the existing scheduler boundary. It applies when the last unshared restore point

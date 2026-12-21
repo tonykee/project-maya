@@ -7352,6 +7352,16 @@ struct Model::Impl {
         }
         // the experts: VRAM slots in what each device has left (after the PCIe lane's staging slots), the rest on the host
         if (!lane_alloc(err)) return false;
+        // Reserve optional prompt-checkpoint snapshots before the expert pool takes the remaining VRAM.
+        // The normal expert placement accounts for this storage, and marks_inside still protects any
+        // additional snapshots needed by a later request.
+        if (const char* prealloc = ds4_env("DS4_MARKS_PREALLOC")) {
+            const int count = std::clamp(std::atoi(prealloc), 0, std::min(kSnapN, marks_cap() + 1));
+            if (chunk > 0 && marks_cap() > 0 && count > 0) {
+                if (!ensure_chunk_snapshots((size_t) count, err)) return false;
+                std::fprintf(stderr, "ds4: %d prompt checkpoint snapshot positions allocated before expert placement (DS4_MARKS_PREALLOC)\n", count);
+            }
+        }
         if (!place_experts(err)) return false;
         if (helper_id >= 0 && !helper_select(err)) return false;
         if (file_experts) {
@@ -31839,6 +31849,21 @@ struct Model::Impl {
                          yl, g.nl - 1, devs[(size_t) L[(size_t) yl].dev].id, a, n - a);
     }
 
+    bool ensure_chunk_snapshots(size_t count, std::string& err) {
+        for (int il = 0; il < g.nl && count > 0; ++il) {
+            Layer& l = L[(size_t) il];
+            Dev& d = devs[(size_t) l.dev];
+            for (size_t i = 0; i < count; ++i) {
+                if (l.snap_win[i] == nullptr && !dalloc(d, l.snap_win[i], (size_t) g.win * win_rb(), err)) return false;
+                if (l.c_kv != nullptr && l.snap_kv[i] == nullptr &&
+                    (!dalloc(d, l.snap_kv[i], (size_t) l.ratio * g.hd, err) ||
+                     !dalloc(d, l.snap_sc[i], (size_t) l.ratio * g.hd, err)))
+                    return false;
+            }
+        }
+        return true;
+    }
+
     // n tokens at positions pos .. in chunks of equal size (at most `chunk`), pipelined over the groups; the logits of
     // the last min(logits_rows, 16) rows (logits_rows > 16: a run of one chunk, every row's into chunk_logits).
     // whole (Model::feed_part): the n tokens are chunks [k0, k1) of that plan, read as its one call reads them - the
@@ -32019,17 +32044,7 @@ struct Model::Impl {
         if (inner != nullptr)
             for (const auto& m : *inner) run.snap_pos.push_back(m.first);
         if (snap_slot >= 0) run.snap_pos.push_back(pos + n - 1);
-        for (int il = 0; il < g.nl && !run.snap_pos.empty(); ++il) {
-            Layer& l = L[(size_t) il];
-            Dev& d = devs[(size_t) l.dev];
-            for (size_t i = 0; i < run.snap_pos.size(); ++i) {
-                if (l.snap_win[i] == nullptr && !dalloc(d, l.snap_win[i], (size_t) g.win * win_rb(), err)) return false;
-                if (l.c_kv != nullptr && l.snap_kv[i] == nullptr &&
-                    (!dalloc(d, l.snap_kv[i], (size_t) l.ratio * g.hd, err) ||
-                     !dalloc(d, l.snap_sc[i], (size_t) l.ratio * g.hd, err)))
-                    return false;
-            }
-        }
+        if (!ensure_chunk_snapshots(run.snap_pos.size(), err)) return false;
         const int T_last = run.T.back();
         n_logits = logits_all ? 0 : std::min(logits_rows, T_last);
         const double tl = now_ms();
