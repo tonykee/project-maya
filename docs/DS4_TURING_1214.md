@@ -4,7 +4,7 @@
 
 The measured deployment used two GeForce RTX 2080 Ti cards with 22 GiB each, a Xeon E5-2696 v4 (22 physical cores), CUDA 12.8, SM75, Maya-XS GGUF and a 393216-token maximum context. The validated engine was built from 1d975b7f869920c550ad9a0d29d088351f3daeea with the experimental source changes. The production executable SHA-256 was 24041e1544b7dbc2cc76ef6a6cc7860a16fcc38db5820ae360a8c616f55c42df.
 
-This branch ports those changes onto upstream main 51748ca0 (Maya 1.2.35). Upstream changes to prompt scratch aliasing, the parallel drafter, EXL3 token overlap, Blackwell/multi-head attention and profiling are retained. The performance tables describe the tested production revision; the main-based port requires its own full-model A/B before production use. New tuning switches are opt-in, with CUDA-only kernels gated out of portable backends.
+This branch ports those changes onto upstream main 51748ca0 (Maya 1.2.35). Upstream changes to prompt scratch aliasing, the parallel drafter, EXL3 token overlap, Blackwell/multi-head attention and profiling are retained. The first performance tables describe the earlier production revision. The full-model port validation, prefill follow-up and deployment are documented below. New tuning switches are opt-in, with CUDA-only kernels gated out of portable backends.
 
 ## Changes
 
@@ -148,4 +148,66 @@ The default adaptive policy logged a tail-stop cost of 7.5 times the time per to
 
 Both answers were correct and stopped naturally. The first actually read 289,954 new tokens (875.41 tok/s) and created a tail checkpoint. The second hit 99.95% of its input, exceeding the 98% reuse threshold and reading only 192 new tokens. The first question's decode speed was below 50 tok/s. This two-request check establishes shared-prefix recovery at near capacity. A broader distribution of decode speed at near capacity requires a larger set of prompts. The main three groups and full Atlas comparison used the port defaults. The focused 37K and 386K reuse retests used the added setting.
 
-The validated downwait101 production build remains selected. Use the extra option when evaluating the port for workloads similar to these shared long prefixes.
+After this initial validation the downwait101 production build was restored. The later controlled qualification and deployment are recorded below.
+
+### Controlled prefill regression and snapshot preallocation
+
+A subsequent isolated A/B used equivalent model settings and the same initial expert profile, independent slots, and independent calibration files. The 1.2.32 production build and the original port read two fresh prompts at each size. The optional preallocation candidate was then tested after natural cooldown. The fan, power and temperature control policy were left at the host's existing settings.
+
+| Cold input | Production samples (tok/s) | Original port samples (tok/s) | Preallocation candidate samples (tok/s) | Candidate median change vs production |
+| --- | ---: | ---: | ---: | ---: |
+| 26K | 969.28 / 949.36 | 891.48 / 862.58 | 991.43 / 969.45 | +2.20% |
+| 96K | 996.03 / 962.59 | 1027.42 / 973.20 | 1083.55 / 1041.25 | +8.48% |
+
+The respective production and candidate medians were 959.32 and 980.44 tok/s for 26K, and 979.31 and 1062.40 tok/s for 96K.
+
+The original port was warmer at the first cold prompt (GPU 0 at 64°C vs 37°C). The preallocation candidate started at 42°C after natural cooldown. Its second 96K prompt used a different prefix marker, leaving previously saved 1.2.32 synthetic slots available for a separate migration check.
+
+The lower 26K throughput coincided with a split near the tail checkpoint. The upstream #1912 capacity check for `Model::marks_inside` can refuse optional extra snapshots after expert placement fills VRAM. Commit `072ddd91` adds opt-in allocation of three snapshot positions before expert placement, using the existing allocation function. The expert pool then accounts for that VRAM, and the existing capacity check still protects any additional snapshots. Restoring the approximately 6,652-token chunk partition removes the observed 26K cold-prefill regression while retaining the same model and precision.
+
+```json
+{
+  "MAYA_DS4_RESTORE_TAIL_AUTO": "0",
+  "MAYA_DS4_MARKS_PREALLOC": "3"
+}
+```
+
+The adaptive tail option also exists in 1.2.32. Its omission of restore points was observed in the 1.2.35 port in this workload.
+
+| Paired decode workload (three prompts each) | Production median tok/s | Candidate median tok/s | Production / candidate weighted tok/s | Production / candidate wall time (s) |
+| --- | ---: | ---: | ---: | ---: |
+| Short | 60.63 | 61.66 | 60.21 / 65.37 | 37.14 / 29.42 |
+| Reused 26K | 57.26 | 55.35 | 59.24 / 57.53 | 45.94 / 48.53 |
+| Reused 96K | 53.55 | 58.96 | 57.21 / 58.97 | 45.69 / 45.75 |
+
+The nine paired requests combined averaged 58.83 and 59.93 weighted decode tok/s, respectively, with 128.77 and 123.70 seconds of wall time. All answers passed the content and natural-stop checks. The small 26K decode sample had a lower median; output length, sampling and thermal variation affect these measurements. A genuine 1.2.32 synthetic slot was copied to the isolated 1.2.35 candidate and restored for a different 96,371-token prompt. It reused 96,158 tokens (99.78%), answered correctly, decoded at 53.0 tok/s, and completed in 5.872 seconds.
+
+### Sustained workload and near-capacity validation
+
+The preallocation candidate then ran the full development workload after natural cooldown to 42°C. The production reference is the original complete downwait101 acceptance run. API wall times include prompt processing and generation; sampled output lengths differ.
+
+| Workload | Production median / weighted tok/s | Candidate median / weighted tok/s | Candidate qualifying requests | Production / candidate total API wall seconds |
+| --- | ---: | ---: | ---: | ---: |
+| Short | 61.41 / 63.12 | 65.26 / 65.92 | 9/10 | 109.06 / 104.65 |
+| Reused 26K, exact original prefix, questions and seeds | 60.89 / 60.31 | 58.75 / 59.17 | 9/10 | 147.05 / 151.36 |
+| Reused 96K | 57.45 / 57.95 | 57.39 / 58.22 | 9/10 | 162.00 / 170.16 |
+| Independent Atlas 37K | 54.80 / 54.08 | 55.43 / 54.36 | 9/10 | 360.74 / 339.78 |
+
+An initial sustained 26K group with a changed prefix marker had 9/10 requests above 50 tok/s, median 60.35 and weighted 59.73 tok/s. One elapsed-time answer incorrectly divided seconds by 1000, yielding 9/10 content checks and 8/10 qualifying requests. The entire original group was rerun independently with the exact production prefix, questions and seeds, yielding 10/10 content checks and 9/10 qualifying requests (table above). An additional question specifying units explicitly passed at 59.98 tok/s. Both runs are retained as independent evidence. The exact 26K retest read its cold prompt at 976.73 tok/s, with reused decode weighted speed about 1.9% below the production reference. All ten Atlas requests exceeded 50 tok/s. One Unity answer's regression example incorrectly constructed and called a MonoBehaviour, so nine qualified, matching the reference content result.
+
+The original groups produced 5,970 / 7,340 / 7,762 / 17,919 tokens. The candidate groups produced 5,955 / 7,557 / 8,399 / 16,877 tokens. The 96K group's API wall time rose by 8.16 seconds with 637 additional output tokens and slightly higher weighted decode speed. Image, tool calls, multi-turn, streaming, greedy, top-k, penalties and logit bias passed. The three groups used for final comparison (candidate short and 96K groups and the exact original 26K retest) passed all 30 content checks.
+
+| Near-capacity scenario | Input / reused tokens | Prompt seconds | Decode tok/s | End-to-end seconds |
+| --- | ---: | ---: | ---: | ---: |
+| Production first | 386127 / 96173 | 475.70 | 42.07 | 480.94 |
+| Candidate first | 386129 / 96175 | 411.80 | 46.09 | 418.36 |
+| Production different follow-up | 386127 / 385935 | 2.56 | 61.49 | 4.71 |
+| Candidate different follow-up | 386129 / 385937 | 2.36 | 63.31 | 5.04 |
+
+Both candidate capacity questions answered correctly and stopped naturally. After the sustained workload the first read 289,954 new tokens at 704.12 tok/s. The different follow-up reused 99.95% of its input, read only 192 new tokens and generated 118 tokens (83 for the earlier production follow-up). Its decode speed exceeded 50 tok/s; the first large-input decode was below 50. This is a two-request capacity check.
+
+The final tested source was `072ddd91e68ba990396aad7511a49e5c38ed21af`, binary SHA-256 `b588035f87199fad1aaa64c7a86169dc065e62eb4a34af23b046ee161c82006d`. The four reference groups each achieved at least 9/10 qualifying requests. Prefill and near-capacity reuse improved, with small variations in decode speed and generated length, and the earlier 1.2.32 synthetic slot restored in practice.
+
+### Deployment and rollback
+
+After the final checks the tested 1.2.35 build was deployed on the measured host with the two environment settings above. The launcher was kept at its original project entry point, with a pinned source worktree and the tested binary in the release directory. The live service health, actual executable, 393216-token context, high reasoning and default temperature 0.6 were verified. The new engine accepted all 263 copied prior conversation slots. The earlier executable, configuration, launcher and slot directory remain available for rollback. The host-specific rollback script in the release directory switches only an idle service, restores the prior files and verifies health. The release metadata identifies the exact tested commit and binary hash.
