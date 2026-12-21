@@ -110,4 +110,42 @@ Code commit 92b23574 was transplanted onto 51748ca0; all seven merge conflict si
 | CUDA ds4_gguf_test --index-ref with DS4_INDEX_TURING=8 and DS4_TOPK_TURING=1 | Passed, 0 failed |
 | CUDA ds4_gguf_test --trims | Passed, 0 failed |
 
-The original two-card delayed CPU-response benchmark was bit-exact on the measured production revision. Its test program also links against the main-based port's CUDA objects; the separate test context had only 48 MiB free, below the test's 64 MiB admission threshold, so it did not execute on the live host. The production service was maintained during these checks. Full-model A/B on the port and real AMD, Intel and Metal hardware validation are still needed before claiming cross-backend or new-main performance.
+The original two-card delayed CPU-response benchmark was bit-exact on the measured production revision. Its test program also links against the main-based port's CUDA objects; the separate test context had only 48 MiB free, below the test's 64 MiB admission threshold, so it did not execute on the live host. The production service was maintained during these checks. The subsequent full-model A/B on the port is recorded below. Real AMD, Intel and Metal hardware validation remains pending.
+
+### Full-model A/B, prefill, and long-prefix reuse
+
+The 1.2.35 port at 711bb34e was exercised on the same two GPUs with the same GGUF, 384K context, high reasoning and default temperature 0.6 as the validated downwait101 deployment. Each temporary trial used a separate service configuration and synthetic slot store. The prior deployment was restored between trials.
+
+| Workload | Production median decode tok/s | Port median decode tok/s | Port requests >50, correct and natural stop | API wall time, production / port (s) |
+| --- | ---: | ---: | ---: | ---: |
+| Short, 10 prompts | 61.41 | 64.52 | 10/10 | 109.06 / 118.84 |
+| Reused 26K, 10 prompts | 60.89 | 59.54 | 9/10 | 147.05 / 149.34 |
+| Reused 96K, 10 prompts | 57.45 | 57.76 | 9/10 | 162.00 / 159.11 |
+| Independent Atlas 37K, 10 prompts | 54.80 | 54.92 | 9/10 | 360.74 / 787.25 |
+
+All 30 main prompts were correct. Image, tool call, multi-turn, streaming, greedy, top-k, penalty and logit-bias checks passed. All 10 Atlas requests exceeded 50 tok/s. Manual review marked one Unity initialization-order example incorrect and confirmed the Lua answer's correct manual move for a case that failed the automated keyword check. The port's default restore policy caused the 37K prompts to reread their shared prefix, explaining the wall-time regression.
+
+| Prompt fill scenario | Newly read tokens | Production prompt time / tok/s | Port default prompt time / tok/s |
+| --- | ---: | ---: | ---: |
+| Cold 26K | 26,605 | 31.17 s / 853.53 | 33.46 s / 795.02 |
+| Cold 96K | 96,365 | 108.96 s / 884.43 | 102.12 s / 943.64 |
+| 386,127 input, 96,173 reused | 289,954 | 475.70 s / 609.53 | 407.43 s / 711.67 |
+
+Prefill throughput is newly read tokens divided by engine prompt-processing time, including applicable restore overhead. With the previous production build, a different question at the 386K tail reused 385,935 tokens, took 2.56 seconds for prompt processing and 4.71 seconds end-to-end, and decoded at 61.49 tok/s. With the port's default policy a different second question reused only 96,173 tokens and took 398.60 seconds end-to-end.
+
+For long shared-prefix workloads on this host, set the existing 1.2.35 environment option in addition to the profile above:
+
+```json
+"MAYA_DS4_RESTORE_TAIL_AUTO": "0"
+```
+
+The default adaptive policy logged a tail-stop cost of 7.5 times the time per token of a long read, and subsequently omitted tail restore points. Setting the option to zero keeps them on every read. Three different 37K follow-up questions with this setting reused 36,912 tokens each, with 2.65–2.66 s prompt processing, 56.59–64.41 tok/s decode, and 12.53–21.94 s end-to-end. All three answered correctly and ended naturally. This 37K retest inherited a nice +5 process priority by mistake, so its decode-speed differences cannot be attributed solely to the option. The following new 386K pair and restored production used normal nice 0. A first 386K retest exactly matched prior individual prompts and demonstrated full-cache recovery. A separate pair of genuinely new tail questions was used to test shared-prefix reuse.
+
+| New 386K tail question, adaptive omission disabled | Reused / input tokens | Prompt processing (s) | Decode tok/s | API wall time (s) |
+| --- | ---: | ---: | ---: | ---: |
+| New question 1 | 96,173 / 386,127 | 331.22 | 45.86 | 335.49 |
+| Different question 2 | 385,935 / 386,127 | 2.20 | 58.71 | 4.20 |
+
+Both answers were correct and stopped naturally. The first actually read 289,954 new tokens (875.41 tok/s) and created a tail checkpoint. The second hit 99.95% of its input, exceeding the 98% reuse threshold and reading only 192 new tokens. The first question's decode speed was below 50 tok/s. This two-request check establishes shared-prefix recovery at near capacity. A broader distribution of decode speed at near capacity requires a larger set of prompts. The main three groups and full Atlas comparison used the port defaults. The focused 37K and 386K reuse retests used the added setting.
+
+The validated downwait101 production build remains selected. Use the extra option when evaluating the port for workloads similar to these shared long prefixes.
