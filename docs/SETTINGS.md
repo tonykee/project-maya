@@ -2694,6 +2694,23 @@ has its own kernel for its `_gfx12` WMMA, opt-in (`DS4_INDEX_TC_GFX12=1`; a 2 x 
 | `DS4_SFX_EXT` | off (0) | opt-in (alias `MAYA_DS4_SFX_EXT`), greedy decode with `--suffix-draft`: extends DSpark chains using matching suffix-table continuations |
 | `DS4_MTP_GRAPH` | off (0) | opt-in (alias `MAYA_DS4_MTP_GRAPH`), CUDA host-free MTP blocks: captures a static CUDA graph for `mtp.0..2` when `p0 >= win` |
 | `DS4_MOE_T1_OL` | on (1) | (alias `MAYA_DS4_MOE_T1_OL`) EXL3 `T == 1` decode: overlaps `moe_down` with CPU MoE and adds CPU/shared outputs in `wait_seq_add` in the same F32 order (`0` disables) |
+| `MAYA_DS4_MOE_DOWN_WAIT` | off | `1` (CUDA, two-member GGUF decode for T=1): runs device-local expert down rows before the CPU answer wait; the combine consumes the CPU answer in the original addition order. Helpers and other paths retain their existing scheduling. |
+| `MAYA_DS4_IQ1_SHAPES` | off | `1`: fixed AVX2 IQ1_S loops for 5120/2304-wide matrices. The variable shape code remains available. |
+| `MAYA_DS4_EXACT_Q8K` | off | `1`: exact AVX2 Q8_K activation quantization after byte parity checks against ggml; falls back if the check or input requirements fail. |
+| `MAYA_DS4_Q6_TILE` | off | `1` on CUDA SM75: losslessly rearrange eligible dense Q6_K matrices (128-row and 256-value boundaries), with a load-time reconstruction check; same weight bytes and arithmetic. |
+| `DS4_INDEX_TURING` | off | `4` or `8`: opt-in SM75 packed-FP4 index-score path, four or eight warps, restricted to covered explicit single-session decode rows. |
+| `DS4_ATTN_TURING` | off | `3`: opt-in SM75 sparse-attention kernel for covered 512-dimensional, 32-head explicit decode rows and fused finish. Other shapes retain the standard kernels. |
+| `DS4_TOPK_TURING` | off | `1`: opt-in SM75 segmented index selection for explicit single-session decode rows, up to 393216 positions and 2048 selected; ordered output with the original tie rule. |
+| `MAYA_DS4_FAST20` | off | `1` on SM75 with vocabulary 129280: exact segmented sampled top-k=20 path for positive temperature, no bias or repetition penalty and no graphs, including the speculative bonus token. Other sampling cases use the original sampler. |
+| `MAYA_DS4_TP_DRAFT_CUT` | off | `1` with the sampled TP fast sampler: check the existing confidence/cumulative cut before each subsequent Markov head row, avoiding rows that would be discarded. |
+| `MAYA_DS4_DRAFT_RETRY` | off | `1`: sampled rounds can retry DSpark after an empty proposal instead of resting for a round. Target verification remains active. |
+| `DS4_EXTRA_TAIL` | off | `192`: retain an additional near-tail restore point where there is an admitted existing tail point, at least six marks, and sufficient prompt length/distance. |
+| `MAYA_DS4_KEEP_RAM_COPY` | off | `1`: preserve immutable host expert copies, including experts in GPU slots, when sufficient RAM and the supported one-part GGUF layout are available. Increased RAM and startup time; opt in with measured headroom. |
+| `MAYA_DS4_TP_WORK` | off | `1`: TP2 1214 GGUF with TP borrow and prompt flow; place more of the prompt workspace in the lent expert-slot region. In this port, the separate `DS4_CHUNK_ALIAS` layout is disabled for this opt-in path to avoid combining unvalidated lifetimes. |
+| `MAYA_DS4_TP_GATHER` | off | `1`: supported TP2 GGUF pinned immutable mirror; build mapped views of member-specific down rows for prompt flow and restore. Requires the RAM mirror and suitable mapping; load checks its admission. |
+| `MAYA_DS4_KEEP_RAM_CHECK` | off | `1` (tests): verify immutable mirror copies against the model file. |
+| `MAYA_DS4_VIEW_CHECK` | off | `1` (tests): compare mapped member-down views with reference copies when restoring. |
+| `MAYA_DS4_GATHER_SWAP` | off | `1` (experimental): use mapped views for cache swaps when the TP gather views exist; not enabled in the validated profile. |
 | `DS4_TP_ROT_BAL` | on (1) | (alias `MAYA_DS4_TP_ROT_BAL`) EXL3 uneven TP FFN splits: balances 128-block rotation offsets by per-GPU free VRAM headroom (`0` disables) |
 | `MAYA_EXL3_MV12_MINB5` | unset (auto) | CUDA `sm_80+` EXL3 6-bit (`K2=12`, `cb=2`) `mv_kernel_k12_v2`: unset selects the 5-block/SM variant by comparing block-wave counts (`ceil(blocks / (5 * sms)) < ceil(blocks / (3 * sms))`); `0` disables it; a positive integer overrides the cutoff in blocks |
 | `MAYA_EXL3_MV12_OCC` | on (1) | CUDA `sm_80+` EXL3 6-bit (`K2=12`, `cb=2`): queries SM occupancy against `mv_kernel_k12_v2` for eligible dispatch (`0` falls back to generic `mv_kernel` occupancy) |
